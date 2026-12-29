@@ -1,9 +1,79 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../Shared/aws.sh
-source "$SCRIPT_DIR/../Shared/aws.sh"
+export AWS_PAGER=""
+export AWS_CLI_AUTO_PROMPT=off
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+require_aws() {
+  local version
+  require_command aws
+  version="$(aws --version 2>&1)"
+  case "$version" in
+    aws-cli/2.*) ;;
+    *) die "AWS CLI v2 is required (found: $version)" ;;
+  esac
+  aws sts get-caller-identity --output json >/dev/null \
+    || die "AWS identity check failed. Verify credentials, network access, and the STS endpoint."
+}
+
+require_jq() {
+  require_command jq
+}
+
+configured_region() {
+  local region
+  region="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+  if [[ -z "$region" ]]; then
+    region="$(aws configure get region 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$region"
+}
+
+require_region() {
+  local region
+  region="$(configured_region)"
+  [[ -n "$region" ]] || die \
+    "No AWS region configured. Set AWS_REGION, AWS_DEFAULT_REGION, or a profile region."
+  printf '%s\n' "$region"
+}
+
+validate_positive_integer() {
+  local LC_ALL=C
+  local digits
+  [[ "$2" =~ ^0*([1-9][0-9]*)$ ]] || die "$1 must be a positive integer"
+  digits="${BASH_REMATCH[1]}"
+  # Compare equal-length digit strings lexically to avoid signed integer overflow.
+  # shellcheck disable=SC2071
+  if (( ${#digits} > 19 )) ||
+    { (( ${#digits} == 19 )) && [[ "$digits" > 9223372036854775807 ]]; }; then
+    die "$1 is too large"
+  fi
+  printf '%s\n' "$digits"
+}
+
+# AWS timestamps can include a UTC offset or fractional seconds.
+aws_timestamp_jq='
+  def aws_timestamp:
+    if type == "number" then .
+    else
+      capture("^(?<time>[0-9T:-]+)(?<fraction>\\.[0-9]+)?(?<zone>Z|[+-][0-9]{2}:[0-9]{2})$")
+      | (((.time + "Z") | fromdateiso8601)
+         + (("0" + (.fraction // "")) | tonumber)
+         - (if .zone == "Z" then 0
+            else (if .zone[0:1] == "+" then 1 else -1 end)
+                 * ((.zone[1:3] | tonumber) * 3600 + (.zone[4:6] | tonumber) * 60)
+            end))
+    end;
+'
 
 usage() {
   cat <<'EOF'

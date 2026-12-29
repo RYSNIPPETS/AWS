@@ -3,9 +3,8 @@
 A collection of standalone Bash scripts for AWS administration, resource inventory,
 security review, cost visibility, monitoring, and routine infrastructure operations.
 
-The repository currently contains 23 scripts. It is a script library rather than a
-single application, so each script has its own purpose, parameters, prerequisites,
-and required AWS permissions.
+Each of the 23 supported scripts includes its own helper functions. Copy any
+one script, check its prerequisites and run it from any directory.
 
 ## Script categories
 
@@ -23,10 +22,9 @@ and required AWS permissions.
 
 ### Repository organization
 
-Scripts are grouped by AWS service or administrative purpose. The repository root is
-reserved for documentation and repository-wide configuration. Shared Bash helpers are
-stored in [`Shared/`](Shared/), validation scripts are stored in [`Tests/`](Tests/),
-and the EC2 bootstrap examples that originated in 2018 are in [`Legacy/`](Legacy/).
+Scripts are grouped by AWS service or administrative purpose. The
+[offline tests](Tests/) are only needed for repository validation.
+Historical examples are in [`Legacy/`](Legacy/).
 
 ## Requirements and compatibility
 
@@ -50,9 +48,9 @@ Run the repository checks from its root:
 make check
 ```
 
-The validation checks Bash syntax, executable permissions, and every supported
-script's help path. Behavioral checks use a local AWS CLI substitute and need no
-AWS credentials. ShellCheck also runs when it is installed.
+The checks validate Bash syntax and executable permissions, then exercise
+each script in isolation. Behavioral checks use a local AWS CLI substitute
+and need no AWS credentials. ShellCheck also runs when installed.
 
 ## Service-specific options
 
@@ -75,11 +73,12 @@ AWS credentials. ShellCheck also runs when it is installed.
 
 ## Getting started
 
-Clone the repository:
+For a single script, save it locally and run `bash inventory.sh --help` with
+the filename you downloaded. To use the full collection, clone the repository.
 
 ```bash
-git clone https://github.com/ryroeu/aws.git
-cd aws
+git clone https://github.com/RYSNIPPETS/AWS.git
+cd AWS
 ```
 
 Select a profile and region, then confirm the active AWS identity:

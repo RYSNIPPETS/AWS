@@ -1,9 +1,58 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../Shared/aws.sh
-source "$SCRIPT_DIR/../Shared/aws.sh"
+export AWS_PAGER=""
+export AWS_CLI_AUTO_PROMPT=off
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+require_aws() {
+  local version
+  require_command aws
+  version="$(aws --version 2>&1)"
+  case "$version" in
+    aws-cli/2.*) ;;
+    *) die "AWS CLI v2 is required (found: $version)" ;;
+  esac
+  aws sts get-caller-identity --output json >/dev/null \
+    || die "AWS identity check failed. Verify credentials, network access, and the STS endpoint."
+}
+
+require_jq() {
+  require_command jq
+}
+
+cost_explorer_periods() {
+  local token="" next page
+  local -a args
+  while :; do
+    args=("$@")
+    if [[ -n "$token" ]]; then
+      args+=(--next-page-token "$token")
+    fi
+    page="$(aws ce get-cost-and-usage --region us-east-1 --output json "${args[@]}")" || return
+    jq -c '.ResultsByTime[]' <<<"$page" || return
+    next="$(jq -r '.NextPageToken // empty' <<<"$page")" || return
+    [[ -n "$next" ]] || break
+    [[ "$next" != "$token" ]] || die "Cost Explorer repeated a continuation token."
+    token="$next"
+  done
+}
+
+utc_date() {
+  date -u '+%Y-%m-%d'
+}
+
+utc_first_day_of_month() {
+  date -u '+%Y-%m-01'
+}
 
 usage() {
   cat <<'EOF'
@@ -33,7 +82,7 @@ if [[ "$start" == "$end" ]]; then
 fi
 
 args=(--time-period "Start=${start},End=${end}" --granularity MONTHLY
-  --metrics UnblendedCost --group-by Type=DIMENSION,Key=SERVICE)
+  --metrics UnblendedCost --group-by "Type=DIMENSION,Key=SERVICE")
 if [[ -n "$billing_view" ]]; then
   args+=(--billing-view-arn "$billing_view")
 fi

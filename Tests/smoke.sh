@@ -2,6 +2,14 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+staging="$(mktemp -d "${TMPDIR:-/tmp}/aws-smoke.XXXXXXXX")"
+trap 'rm -rf -- "$staging"' EXIT
+
+# Test a single downloaded file. Help must work without the repository or AWS.
+mkdir "$staging/isolated"
+printf '#!/bin/bash\nexit 1\n' >"$staging/aws"
+chmod +x "$staging/aws"
+export PATH="$staging:$PATH"
 failures=0
 
 while IFS= read -r script; do
@@ -15,12 +23,14 @@ while IFS= read -r script; do
     printf 'Not executable: %s\n' "${script#"$ROOT_DIR"/}" >&2
     failures=$((failures + 1))
   fi
-  if ! "$script" --help >/dev/null; then
-    printf 'Help check failed: %s\n' "${script#"$ROOT_DIR"/}" >&2
+  cp "$script" "$staging/isolated/snippet.sh"
+  if ! (cd "$staging/isolated" && ./snippet.sh --help >"$staging/help") ||
+    ! grep -q '^Usage:' "$staging/help"; then
+    printf 'Standalone help check failed: %s\n' "${script#"$ROOT_DIR"/}" >&2
     failures=$((failures + 1))
   fi
 done < <(find "$ROOT_DIR" -mindepth 2 -type f -name '*.sh' \
-  -not -path '*/Legacy/*' -not -path '*/Shared/*' -not -path '*/Tests/*' | sort)
+  -not -path '*/Legacy/*' -not -path '*/Tests/*' -not -path '*/.git/*' | sort)
 
 if command -v shellcheck >/dev/null 2>&1; then
   scripts=()

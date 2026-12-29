@@ -1,9 +1,33 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../Shared/aws.sh
-source "$SCRIPT_DIR/../Shared/aws.sh"
+export AWS_PAGER=""
+export AWS_CLI_AUTO_PROMPT=off
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+require_aws() {
+  local version
+  require_command aws
+  version="$(aws --version 2>&1)"
+  case "$version" in
+    aws-cli/2.*) ;;
+    *) die "AWS CLI v2 is required (found: $version)" ;;
+  esac
+  aws sts get-caller-identity --output json >/dev/null \
+    || die "AWS identity check failed. Verify credentials, network access, and the STS endpoint."
+}
+
+require_jq() {
+  require_command jq
+}
 
 usage() {
   cat <<'EOF'

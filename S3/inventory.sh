@@ -1,9 +1,67 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../Shared/aws.sh
-source "$SCRIPT_DIR/../Shared/aws.sh"
+export AWS_PAGER=""
+export AWS_CLI_AUTO_PROMPT=off
+
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+require_aws() {
+  local version
+  require_command aws
+  version="$(aws --version 2>&1)"
+  case "$version" in
+    aws-cli/2.*) ;;
+    *) die "AWS CLI v2 is required (found: $version)" ;;
+  esac
+  aws sts get-caller-identity --output json >/dev/null \
+    || die "AWS identity check failed. Verify credentials, network access, and the STS endpoint."
+}
+
+require_jq() {
+  require_command jq
+}
+
+configured_region() {
+  local region
+  region="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+  if [[ -z "$region" ]]; then
+    region="$(aws configure get region 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$region"
+}
+
+s3_buckets() {
+  local region="$1" include_directory="$2"
+  local buckets
+  buckets="$(aws s3api list-buckets --region "$region" --page-size 1000 --output json)" || return
+  jq -c '(.Buckets // [])[] | . + {BucketType: "general"}' <<<"$buckets" || return
+  if [[ "$include_directory" == true ]]; then
+    buckets="$(aws s3api list-directory-buckets --region "$region" --page-size 1000 --output json)" || return
+    jq -c --arg region "$region" '(.Buckets // [])[]
+      | . + {BucketType: "directory", BucketRegion: $region}' <<<"$buckets"
+  fi
+}
+
+s3_bucket_region() {
+  local bucket="$1" listed_region="$2" fallback_region="$3"
+  local region
+  if [[ "$listed_region" != "-" ]]; then
+    printf '%s\n' "$listed_region"
+    return
+  fi
+  region="$(aws s3api head-bucket --bucket "$bucket" --region "$fallback_region" \
+    --query 'BucketRegion' --output text)" || return
+  [[ -n "$region" && "$region" != None ]] || return 1
+  printf '%s\n' "$region"
+}
 
 usage() {
   cat <<'EOF'

@@ -42,6 +42,8 @@ case "$1 $2" in
   'iam list-entities-for-policy')
     [[ "$*" == *'--policy-usage-filter PermissionsPolicy'* ]]
     printf '%s\n' '{"PolicyRoles":[{"RoleName":"attached-role"}]}' ;;
+  'ec2 describe-volumes' | 'ec2 describe-addresses' | 'ec2 describe-vpcs' | 'elbv2 describe-load-balancers')
+    printf '%s\n' '[{"Name":"sample"}]' ;;
   'ec2 describe-instances')
     cat <<'JSON'
 {"Reservations":[{"Instances":[
@@ -102,6 +104,9 @@ JSON
         fi ;;
     esac ;;
   'logs put-retention-policy') [[ "$*" == *'--retention-in-days 30'* ]] ;;
+  'logs tail')
+    [[ "$*" == *'--since 2h --format short --follow -- sample' ]]
+    printf 'standard log event\n' ;;
   'logs start-query') [[ "$*" == *'--log-group-name=custom-group'* ]]; printf 'test-query-id\n' ;;
   'logs get-query-results')
     printf '%s\n' '{"status":"Complete","results":[[{"field":"@timestamp","value":"2026-11-28 00:00:00"},{"field":"@message","value":"test log"}]]}' ;;
@@ -155,7 +160,7 @@ JSON
 esac
 EOF
 chmod +x "$staging/aws" "$staging/date"
-mkdir "$AWS_TEST_SOURCE"
+mkdir "$AWS_TEST_SOURCE" "$staging/isolated"
 printf 'keep\n' >"$AWS_TEST_SOURCE/keep"
 ln -s "$staging/absent-target" "$AWS_TEST_SOURCE/local-link"
 
@@ -164,7 +169,10 @@ run() {
   shift 2
   : >"$AWS_TEST_CALLS"
   status=0
-  AWS_TEST_CASE="$scenario" bash "$ROOT_DIR/$script" "$@" >"$staging/out" 2>"$staging/err" || status=$?
+  # No helper or other snippet should be available on the non-help paths either.
+  cp "$ROOT_DIR/$script" "$staging/isolated/snippet.sh"
+  (cd "$staging/isolated" && AWS_TEST_CASE="$scenario" bash ./snippet.sh "$@") \
+    >"$staging/out" 2>"$staging/err" || status=$?
 }
 
 fail() {
@@ -173,65 +181,96 @@ fail() {
   exit 1
 }
 
+while read -r script operation; do
+  run list "$script" --output json
+  { [[ "$status" == 0 ]] && grep -Fq "$operation --region eu-west-1" "$AWS_TEST_CALLS" &&
+    jq -e . "$staging/out" >/dev/null; } || fail "standalone inventory $script"
+done <<'EOF'
+CloudWatch/log-groups-without-retention.sh logs describe-log-groups
+EC2/find-unattached-volumes.sh ec2 describe-volumes
+EC2/inventory.sh ec2 describe-instances
+Networking/find-unattached-eips.sh ec2 describe-addresses
+Networking/inventory-load-balancers.sh elbv2 describe-load-balancers
+Networking/inventory-vpcs.sh ec2 describe-vpcs
+RDS/inventory.sh rds describe-db-instances
+EOF
+run standard CloudWatch/tail-log-group.sh --log-group sample --since 2h --follow
+{ [[ "$status" == 0 ]] && grep -q 'standard log event' "$staging/out"; } || fail 'Standard log group'
+
+# Bypassing the prompt alone must never enable a write.
+check_preview() {
+  local script="$1" operation="$2"
+  shift 2
+  run preview "$script" --yes "$@"
+  { [[ "$status" == 0 ]] && grep -q 'Preview only' "$staging/err" &&
+    ! grep -Fq "$operation" "$AWS_TEST_CALLS"; } || fail "preview $script"
+}
+check_preview CloudWatch/set-log-retention.sh 'logs put-retention-policy' --log-group sample --days 30
+check_preview EC2/stop-by-tag.sh 'ec2 stop-instances' --tag 'Name=example?'
+check_preview Lambda/invoke.sh 'lambda invoke' --function sample --payload false --output-file "$staging/preview"
+check_preview RDS/create-snapshot.sh 'rds create-db-cluster-snapshot' --cluster sample --snapshot snapshot-id
+check_preview S3/sync-directory.sh 's3api delete-object' --source "$AWS_TEST_SOURCE" --destination s3://fixture-bucket/folder --delete
+[[ ! -e "$AWS_TEST_SOURCE/new-local" ]] || fail 'S3 uploaded during preview'
+
 run alias Account/whoami.sh
-[[ "$status" == 0 ]] && jq -e '.account_alias_status == "unreadable"' "$staging/out" >/dev/null ||
+{ [[ "$status" == 0 ]] && jq -e '.account_alias_status == "unreadable"' "$staging/out" >/dev/null; } ||
   fail 'unreadable account alias'
 run keys IAMSecurity/audit-access-keys.sh
-[[ "$status" == 0 ]] && grep -q 'None.*fixture.*STALE' "$staging/out" ||
+{ [[ "$status" == 0 ]] && grep -q 'None.*fixture.*STALE' "$staging/out"; } ||
   fail 'IAM username and fractional timestamp'
 run overflow IAMSecurity/audit-access-keys.sh --days 18446744073709551617
 [[ "$status" != 0 && ! -s "$AWS_TEST_CALLS" ]] || fail 'oversized day count'
 run policy IAMSecurity/list-admin-attachments.sh
-[[ "$status" == 0 ]] && grep -q 'attached-role' "$staging/out" || fail 'permissions policy filter'
+{ [[ "$status" == 0 ]] && grep -q 'attached-role' "$staging/out"; } || fail 'permissions policy filter'
 
 run ec2 EC2/stop-by-tag.sh --tag 'Name=example?' --execute --yes
-[[ "$status" == 0 ]] && grep -q 'stop-instances.*i-exact' "$AWS_TEST_CALLS" || fail 'literal EC2 tag'
+{ [[ "$status" == 0 ]] && grep -q 'stop-instances.*i-exact' "$AWS_TEST_CALLS"; } || fail 'literal EC2 tag'
 run cost CostManagement/daily-costs.sh --billing-view-arn arn:fixture
-[[ "$status" == 0 ]] && grep -q '2026-11-02' "$staging/out" || fail 'daily cost continuation'
+{ [[ "$status" == 0 ]] && grep -q '2026-11-02' "$staging/out"; } || fail 'daily cost continuation'
 run cost CostManagement/month-to-date.sh --billing-view-arn arn:fixture
-[[ "$status" == 0 ]] && grep -q 'second-service.*0\.123456789123456789' "$staging/out" ||
+{ [[ "$status" == 0 ]] && grep -q 'second-service.*0\.123456789123456789' "$staging/out"; } ||
   fail 'monthly cost continuation and amount'
 
 run function-error Lambda/invoke.sh --function sample --payload false --output-file "$staging/response" --execute --yes
-[[ "$status" != 0 ]] && grep -q 'fixture error' "$staging/response" || fail 'Lambda error metadata'
+{ [[ "$status" != 0 ]] && grep -q 'fixture error' "$staging/response"; } || fail 'Lambda error metadata'
 run function-payload Lambda/invoke.sh --function sample --payload 'true false' --output-file "$staging/unused"
 [[ "$status" != 0 && ! -s "$AWS_TEST_CALLS" ]] || fail 'multiple JSON values'
 run function-output Lambda/invoke.sh --function sample --payload null --output-file "$staging/missing/response" --execute --yes
-[[ "$status" != 0 ]] && ! grep -q 'lambda invoke' "$AWS_TEST_CALLS" || fail 'unwritable Lambda output'
+{ [[ "$status" != 0 ]] && ! grep -q 'lambda invoke' "$AWS_TEST_CALLS"; } || fail 'unwritable Lambda output'
 run inventory Lambda/inventory.sh --output json
-[[ "$status" == 0 ]] && jq -e '.[0].State == "Failed"' "$staging/out" >/dev/null || fail 'Lambda inventory state'
+{ [[ "$status" == 0 ]] && jq -e '.[0].State == "Failed"' "$staging/out" >/dev/null; } || fail 'Lambda inventory state'
 run custom-log Lambda/tail-logs.sh --function sample
-[[ "$status" == 0 ]] && grep -q 'test log' "$staging/out" || fail 'Lambda custom Essentials log group'
+{ [[ "$status" == 0 ]] && grep -q 'test log' "$staging/out"; } || fail 'Lambda custom Essentials log group'
 run account-retention CloudWatch/set-log-retention.sh --log-group sample --days 30 --execute --yes
-[[ "$status" != 0 ]] && ! grep -q 'put-retention-policy' "$AWS_TEST_CALLS" || fail 'account retention precedence'
+{ [[ "$status" != 0 ]] && ! grep -q 'put-retention-policy' "$AWS_TEST_CALLS"; } || fail 'account retention precedence'
 run old-cli CloudWatch/set-log-retention.sh --log-group sample --days 30 --execute --yes
-[[ "$status" != 0 ]] && ! grep -q 'put-retention-policy' "$AWS_TEST_CALLS" || fail 'old retention model'
+{ [[ "$status" != 0 ]] && ! grep -q 'put-retention-policy' "$AWS_TEST_CALLS"; } || fail 'old retention model'
 run valid-retention CloudWatch/set-log-retention.sh --log-group sample --days 30 --execute --yes
-[[ "$status" == 0 ]] && grep -q 'put-retention-policy' "$AWS_TEST_CALLS" || fail 'group retention operation'
+{ [[ "$status" == 0 ]] && grep -q 'put-retention-policy' "$AWS_TEST_CALLS"; } || fail 'group retention operation'
 run bad-retention CloudWatch/set-log-retention.sh --log-group sample --days '30 60'
 [[ "$status" != 0 && ! -s "$AWS_TEST_CALLS" ]] || fail 'multiple retention day counts'
 
 run directories S3/inventory.sh
-[[ "$status" == 0 ]] && grep -q 'fixture--euw1-az1--x-s3.*directory' "$staging/out" ||
+{ [[ "$status" == 0 ]] && grep -q 'fixture--euw1-az1--x-s3.*directory' "$staging/out"; } ||
   fail 'S3 directory inventory'
 run bad-json S3/inventory.sh
 [[ "$status" != 0 ]] || fail 'S3 parse failure'
 run blocked-read S3/audit-public-access.sh --general-only
-[[ "$status" == 0 ]] && grep -q 'fixture-bucket.*INCOMPLETE_DATA' "$staging/out" ||
+{ [[ "$status" == 0 ]] && grep -q 'fixture-bucket.*INCOMPLETE_DATA' "$staging/out"; } ||
   fail 'S3 unreadable blocking'
 run public-object S3/audit-public-access.sh --object-acls
-[[ "$status" == 0 ]] && grep -q 'fixture-bucket.*REVIEW_PUBLIC_ACCESS' "$staging/out" ||
+{ [[ "$status" == 0 ]] && grep -q 'fixture-bucket.*REVIEW_PUBLIC_ACCESS' "$staging/out"; } ||
   fail 'S3 public object version'
 run sync S3/sync-directory.sh --source "$AWS_TEST_SOURCE" --destination s3://fixture-bucket/folder --delete --execute --yes
-[[ "$status" == 0 ]] && grep -q 'delete-object.*etag-old' "$AWS_TEST_CALLS" || fail 'S3 conditional deletion'
+{ [[ "$status" == 0 ]] && grep -q 'delete-object.*etag-old' "$AWS_TEST_CALLS"; } || fail 'S3 conditional deletion'
 [[ "$(grep -c 'list-objects-v2' "$AWS_TEST_CALLS")" == 1 ]] || fail 'S3 fixed deletion plan'
 
 run unavailable-db RDS/create-snapshot.sh --db sample
-[[ "$status" != 0 ]] && grep -q 'ineligible' "$staging/err" || fail 'RDS snapshot source state'
+{ [[ "$status" != 0 ]] && grep -q 'ineligible' "$staging/err"; } || fail 'RDS snapshot source state'
 run cluster RDS/create-snapshot.sh --cluster sample --snapshot snapshot-id --execute --yes
-[[ "$status" == 0 ]] && grep -q 'create-db-cluster-snapshot' "$AWS_TEST_CALLS" || fail 'RDS cluster snapshot'
+{ [[ "$status" == 0 ]] && grep -q 'create-db-cluster-snapshot' "$AWS_TEST_CALLS"; } || fail 'RDS cluster snapshot'
 run snapshots RDS/find-old-manual-snapshots.sh
-[[ "$status" == 0 ]] && grep -q 'old-instance' "$staging/out" && grep -q 'old-cluster' "$staging/out" &&
-  ! grep -q 'no-date' "$staging/out" || fail 'RDS snapshot age and type'
+{ [[ "$status" == 0 ]] && grep -q 'old-instance' "$staging/out" && grep -q 'old-cluster' "$staging/out" &&
+  ! grep -q 'no-date' "$staging/out"; } || fail 'RDS snapshot age and type'
 
 printf 'All behavioral regression checks passed.\n'
